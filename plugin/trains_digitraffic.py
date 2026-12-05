@@ -1,0 +1,375 @@
+# trains_digitraffic.py from
+# https://github.com/sgofferj/trakbridge-plugin-trains-digitraffic.git
+#
+# Copyright Stefan Gofferje
+#
+# Licensed under the Gnu General Public License Version 3 or higher (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at https://www.gnu.org/licenses/gpl-3.0.en.html
+
+"""
+Fintraffic Digitraffic train tracking plugin for TrakBridge.
+
+Polls the Digitraffic railway GraphQL API for currently running trains and
+emits CoT events for their latest known GPS position.
+"""
+
+import asyncio
+import fnmatch
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+import aiohttp
+from plugins.base_plugin import (
+    BaseGPSPlugin,
+    PluginConfigField,
+)
+from services.logging_service import get_module_logger
+
+logger = get_module_logger(__name__)
+
+DIGITRAFFIC_GRAPHQL_URL = "https://rata.digitraffic.fi/api/v2/graphql/graphql"
+DIGITRAFFIC_USER = "trakbridge-plugin-trains-digitraffic/0.1"
+
+# ATAK has no dedicated civilian railway vehicle type; the HSL plugin uses the
+# same generic multi-passenger vehicle type for trains.
+COT_TYPE_TRAIN = "a-f-G-E-V-C-M"
+
+# Digitraffic GPS devices report every ~6 s, but a train's latest known fix can
+# be older when the unit has no GPS or the device is switched off. Drop fixes
+# older than this to avoid stale icons on the map.
+MAX_LOCATION_AGE_SECONDS = 900
+
+GRAPHQL_QUERY = """
+{
+  currentlyRunningTrains {
+    trainNumber
+    departureDate
+    commuterLineid
+    trainType {
+      name
+      trainCategory { name }
+    }
+    operator { shortCode }
+    trainLocations(orderBy: {timestamp: DESCENDING}, take: 1) {
+      speed
+      timestamp
+      location
+    }
+  }
+}
+"""
+
+
+class TrainsDigitrafficPlugin(BaseGPSPlugin):  # type: ignore[misc]
+    """Fintraffic Digitraffic real-time train tracking integration"""
+
+    PLUGIN_NAME = "trains_digitraffic"
+
+    @classmethod
+    def get_plugin_name(cls) -> str:
+        return cls.PLUGIN_NAME
+
+    @property
+    def plugin_name(self) -> str:
+        return self.PLUGIN_NAME
+
+    @property
+    def plugin_metadata(self) -> Dict[str, Any]:
+        return {
+            "display_name": "Digitraffic Trains Plugin",
+            "description": "Real-time tracking of Finnish trains via "
+            "Fintraffic Digitraffic",
+            "icon": "fas fa-train",
+            "category": "osint",
+            "min_poll_interval": 5,
+            "hide_cot_type": True,
+            "config_fields": [
+                PluginConfigField(
+                    name="train_number_filter",
+                    label="Train Number Filter",
+                    field_type="text",
+                    required=False,
+                    default_value="",
+                    placeholder="e.g., 1,59,7*",
+                    help_text=(
+                        "Comma-separated train numbers to show. Wildcards are "
+                        "supported. Leave empty for all train numbers."
+                    ),
+                ),
+                PluginConfigField(
+                    name="train_type_filter",
+                    label="Train Type Filter",
+                    field_type="text",
+                    required=False,
+                    default_value="",
+                    placeholder="e.g., IC,S,PYO",
+                    help_text=(
+                        "Comma-separated train type codes (trainType.name). "
+                        "Wildcards are supported. Leave empty for all types."
+                    ),
+                ),
+                PluginConfigField(
+                    name="train_category_filter",
+                    label="Train Category Filter",
+                    field_type="text",
+                    required=False,
+                    default_value="",
+                    placeholder="e.g., Long-distance,Commuter",
+                    help_text=(
+                        "Comma-separated train categories "
+                        "(trainType.trainCategory). Wildcards are supported. "
+                        "Leave empty for all categories."
+                    ),
+                ),
+                PluginConfigField(
+                    name="operator_filter",
+                    label="Operator Filter",
+                    field_type="text",
+                    required=False,
+                    default_value="",
+                    placeholder="e.g., vr",
+                    help_text=(
+                        "Comma-separated operator short codes (e.g., vr). "
+                        "Wildcards are supported. Leave empty for all operators."
+                    ),
+                ),
+            ],
+            "help_sections": [
+                {
+                    "title": "Overview",
+                    "content": [
+                        "This plugin polls the Fintraffic Digitraffic railway "
+                        "GraphQL API and generates CoT events for trains "
+                        "currently running in Finland.",
+                        "All filters are combined with AND. Each filter accepts "
+                        "a comma-separated list and fnmatch-style wildcards. "
+                        "An empty filter matches everything.",
+                        "Data source: Fintraffic / Digitraffic (CC BY 4.0).",
+                    ],
+                }
+            ],
+        }
+
+    def _get_filters(self) -> Dict[str, str]:
+        config = self.get_decrypted_config()
+        return {
+            "train_number": str(config.get("train_number_filter", "") or "").strip(),
+            "train_type": str(config.get("train_type_filter", "") or "").strip(),
+            "train_category": str(
+                config.get("train_category_filter", "") or ""
+            ).strip(),
+            "operator": str(config.get("operator_filter", "") or "").strip(),
+        }
+
+    @staticmethod
+    def _matches_any(value: Any, filter_str: str) -> bool:
+        """Return True if value matches any comma-separated fnmatch pattern."""
+        if not filter_str:
+            return True
+
+        text = str(value).lower()
+        for pattern in filter_str.split(","):
+            cleaned = pattern.strip().lower()
+            if cleaned and fnmatch.fnmatch(text, cleaned):
+                return True
+        return False
+
+    def _matches_train(self, train: Dict[str, Any], filters: Dict[str, str]) -> bool:
+        train_type = train.get("trainType") or {}
+        category = train_type.get("trainCategory") or {}
+        operator = train.get("operator") or {}
+
+        return (
+            self._matches_any(train.get("trainNumber", ""), filters["train_number"])
+            and self._matches_any(train_type.get("name", ""), filters["train_type"])
+            and self._matches_any(category.get("name", ""), filters["train_category"])
+            and self._matches_any(operator.get("shortCode", ""), filters["operator"])
+        )
+
+    def _process_train(
+        self,
+        train: Dict[str, Any],
+        filters: Dict[str, str],
+        now: datetime,
+    ) -> Optional[Dict[str, Any]]:
+        """Convert one Digitraffic GraphQL train into a location dict."""
+        if not self._matches_train(train, filters):
+            return None
+
+        locations = train.get("trainLocations") or []
+        if not locations:
+            return None
+
+        location = locations[0]
+        coordinates = location.get("location")
+        if not isinstance(coordinates, (list, tuple)) or len(coordinates) < 2:
+            return None
+
+        try:
+            lon = float(coordinates[0])
+            lat = float(coordinates[1])
+        except (TypeError, ValueError):
+            return None
+
+        timestamp_raw = location.get("timestamp")
+        timestamp = (
+            str(timestamp_raw)
+            if timestamp_raw
+            else now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        )
+
+        try:
+            fix_time = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            if fix_time.tzinfo is None:
+                fix_time = fix_time.replace(tzinfo=timezone.utc)
+            if (now - fix_time).total_seconds() > MAX_LOCATION_AGE_SECONDS:
+                return None
+        except ValueError:
+            pass
+
+        speed_kmh = location.get("speed") or 0
+        try:
+            speed = float(speed_kmh) / 3.6
+        except (TypeError, ValueError):
+            speed = 0.0
+
+        train_number = str(train.get("trainNumber", ""))
+        departure_date = str(train.get("departureDate", ""))
+        train_type_name = str((train.get("trainType") or {}).get("name", ""))
+        train_category = str(
+            ((train.get("trainType") or {}).get("trainCategory") or {}).get("name", "")
+        )
+        operator = str((train.get("operator") or {}).get("shortCode", ""))
+        commuter_line = str(train.get("commuterLineid") or "")
+
+        label = commuter_line or train_type_name
+        name_parts = [operator.upper() if operator else "TRAIN"]
+        if label:
+            name_parts.append(label)
+        if train_number:
+            name_parts.append(train_number)
+        name = " ".join(name_parts)
+
+        remark_lines = [
+            f"Train number: {train_number or 'n/a'}",
+            f"Train type: {train_type_name or 'n/a'}",
+            f"Train category: {train_category or 'n/a'}",
+            f"Operator: {operator or 'n/a'}",
+            f"Departure date: {departure_date or 'n/a'}",
+        ]
+        if commuter_line:
+            remark_lines.append(f"Commuter line: {commuter_line}")
+        remark_lines.append(f"Speed: {speed_kmh} km/h")
+        remark_lines.append(f"Position updated: {timestamp}")
+        remark_lines.append("#train")
+
+        operator_key = (operator or "unknown").lower()
+        uid = f"trains-{operator_key}-{departure_date}-{train_number}"
+
+        return {
+            "uid": uid,
+            "cot_type": COT_TYPE_TRAIN,
+            "lat": lat,
+            "lon": lon,
+            "hae": 0,
+            "name": name,
+            "speed": speed,
+            "course": 0.0,
+            "description": "\n".join(remark_lines),
+            "timestamp": timestamp,
+        }
+
+    async def fetch_locations(
+        self, session: aiohttp.ClientSession
+    ) -> List[Dict[str, Any]]:
+        filters = self._get_filters()
+        now = datetime.now(timezone.utc)
+
+        try:
+            timeout = aiohttp.ClientTimeout(total=15)
+            headers = {
+                "Digitraffic-User": DIGITRAFFIC_USER,
+                "Accept-Encoding": "gzip",
+                "Content-Type": "application/json",
+            }
+            async with session.post(
+                DIGITRAFFIC_GRAPHQL_URL,
+                json={"query": GRAPHQL_QUERY},
+                headers=headers,
+                timeout=timeout,
+            ) as response:
+                response.raise_for_status()
+                data = await response.json(content_type=None)
+        except (
+            aiohttp.ClientError,
+            asyncio.TimeoutError,
+            ValueError,
+            TypeError,
+        ) as exc:
+            logger.error(f"Trains: Error polling Digitraffic: {exc}")
+            return []
+
+        if not isinstance(data, dict):
+            logger.error("Trains: Unexpected Digitraffic response")
+            return []
+
+        errors = data.get("errors")
+        if errors:
+            logger.error(f"Trains: Digitraffic GraphQL errors: {errors}")
+            return []
+
+        payload = data.get("data")
+        if not isinstance(payload, dict):
+            logger.error("Trains: Digitraffic response has no data")
+            return []
+
+        trains = payload.get("currentlyRunningTrains") or []
+        if not isinstance(trains, list):
+            logger.error("Trains: Unexpected currentlyRunningTrains payload")
+            return []
+
+        locations: List[Dict[str, Any]] = []
+        for train in trains:
+            try:
+                location = self._process_train(train, filters, now)
+            except (KeyError, TypeError, ValueError) as exc:
+                logger.error(f"Trains: Error processing train: {exc}")
+                continue
+            if location:
+                locations.append(location)
+
+        return locations
+
+    def validate_config(self) -> bool:
+        return True
+
+    async def test_connection(self) -> Dict[str, Any]:
+        query = "{ currentlyRunningTrains(take: 1) { trainNumber } }"
+        try:
+            timeout = aiohttp.ClientTimeout(total=10)
+            headers = {
+                "Digitraffic-User": DIGITRAFFIC_USER,
+                "Accept-Encoding": "gzip",
+                "Content-Type": "application/json",
+            }
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    DIGITRAFFIC_GRAPHQL_URL,
+                    json={"query": query},
+                    headers=headers,
+                    timeout=timeout,
+                ) as response:
+                    response.raise_for_status()
+                    data = await response.json(content_type=None)
+            if isinstance(data, dict) and data.get("errors"):
+                return {
+                    "success": False,
+                    "message": f"Digitraffic GraphQL error: {data['errors']}",
+                }
+            return {
+                "success": True,
+                "message": "Digitraffic railway API reachable",
+            }
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            return {"success": False, "message": f"Digitraffic API error: {e}"}
