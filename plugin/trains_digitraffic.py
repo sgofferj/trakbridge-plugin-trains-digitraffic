@@ -16,8 +16,9 @@ emits CoT events for their latest known GPS position.
 
 import asyncio
 import fnmatch
+import math
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import aiohttp
 from plugins.base_plugin import (
@@ -29,7 +30,7 @@ from services.logging_service import get_module_logger
 logger = get_module_logger(__name__)
 
 DIGITRAFFIC_GRAPHQL_URL = "https://rata.digitraffic.fi/api/v2/graphql/graphql"
-DIGITRAFFIC_USER = "trakbridge-plugin-trains-digitraffic/0.1"
+DIGITRAFFIC_USER = "trakbridge-plugin-trains-digitraffic/0.1.1"
 
 # ATAK has no dedicated civilian railway vehicle type; the HSL plugin uses the
 # same generic multi-passenger vehicle type for trains.
@@ -39,6 +40,13 @@ COT_TYPE_TRAIN = "a-f-G-E-V-C-M"
 # be older when the unit has no GPS or the device is switched off. Drop fixes
 # older than this to avoid stale icons on the map.
 MAX_LOCATION_AGE_SECONDS = 900
+
+# Digitraffic's train locations contain speed, accuracy, timestamp and position
+# but no heading/bearing. The course is therefore derived from the two most
+# recent fixes of a train. Fixes are ~6 s apart, so the pair must be close
+# together in time and far enough apart in space to give a usable bearing.
+MIN_COURSE_DISTANCE_METERS = 10.0
+MAX_COURSE_GAP_SECONDS = 120.0
 
 GRAPHQL_QUERY = """
 {
@@ -51,7 +59,7 @@ GRAPHQL_QUERY = """
       trainCategory { name }
     }
     operator { shortCode }
-    trainLocations(orderBy: {timestamp: DESCENDING}, take: 1) {
+    trainLocations(orderBy: {timestamp: DESCENDING}, take: 5) {
       speed
       timestamp
       location
@@ -61,10 +69,55 @@ GRAPHQL_QUERY = """
 """
 
 
+def _parse_fix_time(timestamp: Any) -> Optional[datetime]:
+    """Parse a Digitraffic timestamp into an aware UTC datetime."""
+    if not timestamp:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _distance_meters(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
+    """Great-circle distance between two WGS84 points in meters."""
+    radius = 6371000.0
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dphi = phi2 - phi1
+    dlambda = math.radians(lon2 - lon1)
+    hav = (
+        math.sin(dphi / 2) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
+    )
+    return 2 * radius * math.asin(math.sqrt(hav))
+
+
+def _bearing_degrees(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
+    """Initial true bearing in degrees (0..360) from point 1 to point 2."""
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dlambda = math.radians(lon2 - lon1)
+    y = math.sin(dlambda) * math.cos(phi2)
+    x = math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(
+        dlambda
+    )
+    return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+
+
 class TrainsDigitrafficPlugin(BaseGPSPlugin):  # type: ignore[misc]
     """Fintraffic Digitraffic real-time train tracking integration"""
 
     PLUGIN_NAME = "trains_digitraffic"
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        # Last known course per train UID. Used when a poll has no pair of
+        # fixes far enough apart to derive a bearing (e.g. train at a stand).
+        self._last_courses: Dict[str, float] = {}
 
     @classmethod
     def get_plugin_name(cls) -> str:
@@ -187,6 +240,43 @@ class TrainsDigitrafficPlugin(BaseGPSPlugin):  # type: ignore[misc]
             and self._matches_any(operator.get("shortCode", ""), filters["operator"])
         )
 
+    def _derive_course(self, uid: str, locations: List[Dict[str, Any]]) -> float:
+        """Derive a train's course from its most recent GPS fixes.
+
+        Digitraffic reports no heading for train locations, so the bearing is
+        calculated between the newest fix and the newest earlier fix that is
+        far enough away (and close enough in time) to give a usable direction.
+        The API returns ``trainLocations`` newest first.
+        """
+        fixes: List[Tuple[Optional[datetime], float, float]] = []
+        for location in locations:
+            coordinates = location.get("location")
+            if not isinstance(coordinates, (list, tuple)) or len(coordinates) < 2:
+                continue
+            try:
+                lon = float(coordinates[0])
+                lat = float(coordinates[1])
+            except (TypeError, ValueError):
+                continue
+            fixes.append((_parse_fix_time(location.get("timestamp")), lon, lat))
+
+        for old_time, old_lon, old_lat in fixes[1:]:
+            new_time, new_lon, new_lat = fixes[0]
+            if (
+                _distance_meters(old_lon, old_lat, new_lon, new_lat)
+                < MIN_COURSE_DISTANCE_METERS
+            ):
+                continue
+            if old_time is not None and new_time is not None:
+                gap = (new_time - old_time).total_seconds()
+                if gap < 0 or gap > MAX_COURSE_GAP_SECONDS:
+                    continue
+            course = _bearing_degrees(old_lon, old_lat, new_lon, new_lat)
+            self._last_courses[uid] = course
+            return course
+
+        return self._last_courses.get(uid, 0.0)
+
     def _process_train(
         self,
         train: Dict[str, Any],
@@ -251,6 +341,10 @@ class TrainsDigitrafficPlugin(BaseGPSPlugin):  # type: ignore[misc]
             name_parts.append(train_number)
         name = " ".join(name_parts)
 
+        operator_key = (operator or "unknown").lower()
+        uid = f"trains-{operator_key}-{departure_date}-{train_number}"
+        course = self._derive_course(uid, locations)
+
         remark_lines = [
             f"Train number: {train_number or 'n/a'}",
             f"Train type: {train_type_name or 'n/a'}",
@@ -261,11 +355,10 @@ class TrainsDigitrafficPlugin(BaseGPSPlugin):  # type: ignore[misc]
         if commuter_line:
             remark_lines.append(f"Commuter line: {commuter_line}")
         remark_lines.append(f"Speed: {speed_kmh} km/h")
+        if course:
+            remark_lines.append(f"Course: {course:.0f} deg")
         remark_lines.append(f"Position updated: {timestamp}")
         remark_lines.append("#train")
-
-        operator_key = (operator or "unknown").lower()
-        uid = f"trains-{operator_key}-{departure_date}-{train_number}"
 
         return {
             "uid": uid,
@@ -275,7 +368,7 @@ class TrainsDigitrafficPlugin(BaseGPSPlugin):  # type: ignore[misc]
             "hae": 0,
             "name": name,
             "speed": speed,
-            "course": 0.0,
+            "course": course,
             "description": "\n".join(remark_lines),
             "timestamp": timestamp,
         }
@@ -338,6 +431,12 @@ class TrainsDigitrafficPlugin(BaseGPSPlugin):  # type: ignore[misc]
                 continue
             if location:
                 locations.append(location)
+
+        # Drop cached courses for trains that are no longer running.
+        seen_uids = {location["uid"] for location in locations}
+        for uid in list(self._last_courses):
+            if uid not in seen_uids:
+                del self._last_courses[uid]
 
         return locations
 

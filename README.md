@@ -26,7 +26,9 @@ case-insensitive. An empty filter matches everything.
 - Real-time GPS positions for currently running Finnish trains.
 - Flexible filtering by train number, train type, train category and operator.
 - Train metadata (number, type, category, operator, departure date, commuter
-  line, speed, fix time) included in the CoT remarks, tagged `#train`.
+  line, speed, course, fix time) included in the CoT remarks, tagged `#train`.
+- Course is derived from consecutive GPS fixes, as Digitraffic delivers no
+  heading.
 - Stale fixes (older than 15 minutes) and trains without a GPS fix are skipped.
 - No API key required; the plugin identifies itself with a `Digitraffic-User`
   header and requests gzip-compressed responses as required by Digitraffic.
@@ -54,6 +56,15 @@ Copyright Stefan Gofferje
 Licensed under the Gnu General Public License Version 3 or higher.
 
 ## Changelog
+
+### 0.1.1
+- Train course (heading) is now derived from the last two GPS fixes of each
+  train. Digitraffic's location data contains no bearing, so previously all
+  trains were reported with course 0 (due north).
+- Course is kept from the previous poll when a train stands still (duplicate
+  fixes) and shown in the CoT remarks as `Course: <deg> deg`.
+- Requires at least 10 m movement between fixes and ignores fixes more than
+  120 s apart to avoid bogus bearings at stops.
 
 ### 0.1.0
 - Initial release.

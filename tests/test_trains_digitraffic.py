@@ -72,6 +72,7 @@ def test_process_train_basic():
     assert result["lat"] == 60.215
     assert result["lon"] == 24.938
     assert abs(result["speed"] - (142 / 3.6)) < 1e-6
+    # Only one fix available: no bearing can be derived yet.
     assert result["course"] == 0.0
     assert "#train" in result["description"]
     assert result["description"].endswith("#train")
@@ -80,6 +81,63 @@ def test_process_train_basic():
     assert "Train category: Long-distance" in result["description"]
     assert "Operator: vr" in result["description"]
     assert "Departure date: 2026-12-05" in result["description"]
+
+
+def moving_train(east_offset: float = 0.001):
+    """Train moving due east at ~60.215 N (newest fix first)."""
+    return make_train(
+        locations=[
+            {
+                "speed": 100,
+                "timestamp": now_iso(),
+                "location": [24.938 + east_offset, 60.215],
+            },
+            {
+                "speed": 100,
+                "timestamp": now_iso(-6),
+                "location": [24.938, 60.215],
+            },
+        ]
+    )
+
+
+def test_process_train_derives_course_from_fixes():
+    plugin = make_plugin()
+    result = process(plugin, moving_train())
+
+    assert result is not None
+    assert abs(result["course"] - 90.0) < 1.0
+    assert "Course: 90 deg" in result["description"]
+
+
+def test_process_train_keeps_last_course_when_standing_still():
+    plugin = make_plugin()
+    process(plugin, moving_train())
+
+    stopped = make_train(
+        locations=[
+            {"speed": 0, "timestamp": now_iso(), "location": [24.939, 60.215]},
+            {"speed": 0, "timestamp": now_iso(-6), "location": [24.939, 60.215]},
+        ]
+    )
+    result = process(plugin, stopped)
+
+    assert result is not None
+    assert abs(result["course"] - 90.0) < 1.0
+
+
+def test_process_train_ignores_fixes_with_too_large_gap():
+    plugin = make_plugin()
+    train = make_train(
+        locations=[
+            {"speed": 100, "timestamp": now_iso(), "location": [24.939, 60.215]},
+            {"speed": 100, "timestamp": now_iso(-3600), "location": [24.938, 60.215]},
+        ]
+    )
+    result = process(plugin, train)
+
+    assert result is not None
+    assert result["course"] == 0.0
 
 
 def test_process_train_commuter_line_in_callsign_and_remarks():

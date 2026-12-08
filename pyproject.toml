@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "trakbridge-plugin-trains-digitraffic"
-version = "0.1.0"
+version = "0.1.1"
 description = "Fintraffic Digitraffic train tracking plugin for TrakBridge"
 authors = ["Stefan Gofferje <stefan@gofferje.net>"]
 license = "GPL-3.0-or-later"

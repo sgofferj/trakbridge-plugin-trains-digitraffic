@@ -1,6 +1,6 @@
 id: trains_digitraffic
 name: Digitraffic Trains Plugin
-version: "0.1.0"
+version: "0.1.1"
 entry_point: plugin/trains_digitraffic.py
 class_name: TrainsDigitrafficPlugin
 description: "Real-time tracking of Finnish trains via Fintraffic Digitraffic"
